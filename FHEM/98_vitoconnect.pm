@@ -106,6 +106,7 @@ use FHEM::SynoModules::SMUtils qw (
                                   );                                                 # Hilfsroutinen Modul
 
 my %vNotesIntern = (
+  "1.2.0"  => "22.08.2026  Quota Warning erst ab 90%",
   "1.1.9"  => "28.06.2026  Neues Reading apiQuotaUsedPercentLastDay - zeigt im Nachhinein wie nah man gestern am 1450/Tag-Limit war. Bei Multi-Device basiert auf apiCallsLastDayAccount, sonst auf apiCallsLastDay.",
   "1.1.8"  => "28.06.2026  Neues Reading apiCallsLastDayAccount fuer Multi-Device-Symmetrie zu apiCallsTodayAccount (Summe der gestrigen Calls ueber alle Devices mit gleichem apiKey). Live-berechnet, kann in den ersten Minuten nach Mitternacht kurz inkonsistent sein.",
   "1.1.7"  => "26.06.2026  24h-Cleanup laeuft jetzt fuer alle Listen-Typen (errors/info/status/service/unknown), auch wenn Type aktuell leer ist. Behebt Stale-Eintraege in unknown.list aus Stride-Bug-Zeit. Leere Liste leert das Reading sauber.",
@@ -5022,7 +5023,7 @@ sub vitoconnect_incrementApiCallsToday {
     # Quota in Prozent vom Tageslimit (1450, siehe Modul-Header).
     my $percent = int($quotaBase * 100 / $API_DAILY_LIMIT);
     readingsSingleUpdate($hash, "apiQuotaUsedPercent", $percent, 1);
-    Log3($name, 3, "$name - WARNUNG: API-Quota bei ${percent}% (>= 80%)") if $percent >= 80;
+    Log3($name, 3, "$name - WARNUNG: API-Quota bei ${percent}% (>= 90%)") if $percent >= 90;
 
     # Gleiche Logik fuer den Vortag: zeigt im Nachhinein wie nah man am Limit war.
     # Kein Warnlog, weil rein historisch.
