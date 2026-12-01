@@ -1,0 +1,6 @@
+# Dieses Repo IST das private FHEM-Repo (stefanru).
+# Das globale ~/.gitignore_global (Muster **/*[Ff][Hh][Ee][Mm]*) wuerde hier
+# ALLE Dateien mit "FHEM" im Pfad ignorieren (Ordner heisst FHEM/). Darum
+# genau in diesem Repo wieder un-ignorieren:
+!FHEM/
+!FHEM/**
