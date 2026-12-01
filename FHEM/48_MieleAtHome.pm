@@ -35,7 +35,7 @@ use Encode qw(encode_utf8);
 use List::Util qw[min max];
 use JSON;
 
-my $version = "2.1.7";
+my $version = "2.1.8";
 
 # Changelog stefanru:
 #  2.1.1  fix: encode_base64($value,'') in MAH_setKeyValue (trailing <0a> broke token storage)
@@ -45,6 +45,7 @@ my $version = "2.1.7";
 #  2.1.5  nicer API-error hints (off/not remote-enabled); device-only cmds rejected on gateway
 #  2.1.6  fix: accept ProgramID (state) and programId (catalog) -> empty program name in lastUsedPrograms
 #  2.1.7  add: set ambientLight enable|disable + extra state readings (core temps, fillingLevels; defined-guarded)
+#  2.1.8  add: set deviceName <text> + set colors <name|#RRGGBB> -> PUT /actions; read actions_colors
 
 my $MAH_hasMimeBase64 = 1;
 
@@ -85,8 +86,8 @@ use constant MODE_ACTIONS => {
 # DONE: <option value="targetTemperature">targetTemperature</option>
 
 # DONE: <option value="programId">programId</option>   # stefanru 2.1.4: set program -> PUT /programs
-# TODO: <option value="deviceName">deviceName</option>
-# TODO: <option value="colors">colors</option>
+# DONE: <option value="deviceName">deviceName</option>  # stefanru 2.1.8: set deviceName <text> -> PUT /actions
+# DONE: <option value="colors">colors</option>          # stefanru 2.1.8: set colors <name|#RRGGBB> -> PUT /actions
 
 use constant COUNTRIES => {
 		"Miele-Deutschland"          => "de-DE",
@@ -467,6 +468,14 @@ sub MAH_SetFn($$@)
 		return "usage: program <programId|name> [temperature <celsius>] [duration <[h]h:mm>]" if(@args < 1);
 		return MAH_setProgram($hash, @args);
 	}
+	elsif( $cmd eq 'deviceName') {
+		return "usage: deviceName <text>" if(@args < 1);
+		return MAH_setDeviceName($hash, join(" ", @args));
+	}
+	elsif( $cmd eq 'colors') {
+		return "usage: colors <name|#RRGGBB>" if(@args != 1);
+		return MAH_setColors($hash, $args[0]);
+	}
 	elsif( $cmd =~ /targetTemperature_zone([0-9]+)/) {
 		return "usage: targetTemperature_zone${1} <temp>" if(@args != 1);
 		return MAH_setTargetTemperature($hash, $1, $args[0]);
@@ -509,6 +518,16 @@ sub MAH_SetFn($$@)
 		# once the catalog reading exists, otherwise the dropdown would be empty.
 		my $programCmds = MAH_getProgramCommands($hash);
 		$list   .= "program:${programCmds} " if (defined($hash->{DEVICE_ID}) && $programCmds ne "");
+
+		# deviceName: the "actions_deviceName" capability is a boolean (1 = renaming
+		# currently allowed). free-text argument, so no dropdown values.
+		$list   .= "deviceName " if (defined($hash->{DEVICE_ID}) && ReadingsNum($name, "actions_deviceName", 0) == 1);
+
+		# colors: "actions_colors" is a comma-separated list of the currently allowed
+		# color names (only hoods with ambient light). offer them as a dropdown; an
+		# rgb hex value (#RRGGBB) is also accepted but cannot be pre-listed.
+		my $colorCmds = ReadingsVal($name, "actions_colors", "");
+		$list   .= "colors:${colorCmds} " if (defined($hash->{DEVICE_ID}) && $colorCmds ne "");
 
 		# target temperatures
 		my @availableTargetTemperatures = split(/ /, ReadingsVal($name, "actions_targetTemperature", ""));
@@ -1855,7 +1874,7 @@ sub MAH_updateActionReadings($$)
 	readingsBulkUpdate($hash, "actions_deviceName",        $json->{deviceName});
 	readingsBulkUpdate($hash, "actions_powerOff",          defined($json->{powerOff}) ? $json->{powerOff} : "0");
 	readingsBulkUpdate($hash, "actions_powerOn",           defined($json->{powerOn})  ? $json->{powerOn}  : "0");
-	# readingsBulkUpdate($hash, "actions_colors", );
+	readingsBulkUpdate($hash, "actions_colors",            join(",", @{$json->{colors}})) if (ref($json->{colors}) eq "ARRAY");
 	readingsBulkUpdate($hash, "actions_modes",             join(",", @{$json->{modes}}));
 	readingsEndUpdate($hash, 1 );
 
@@ -2152,6 +2171,54 @@ sub MAH_setMode($$)
 	}
 
 	return MAH_setAction($hash, "modes", "${modeActionId}");
+}
+
+#------------------------------------------------------------------------------------------------------
+# MAH_setDeviceName
+# renames the appliance via the "deviceName" action (PUT /actions, body {"deviceName":"..."}).
+# the capability reading "actions_deviceName" is a boolean (1 = renaming currently allowed).
+# the value is a free-text string, so it is json-encoded for correct quoting/escaping.
+#------------------------------------------------------------------------------------------------------
+sub MAH_setDeviceName
+{
+	my ($hash, $deviceName) = @_;
+	my $name = $hash->{NAME};
+
+	if (ReadingsNum($name, "actions_deviceName", 0) != 1) {
+		return "'deviceName' is currently not available";
+	}
+
+	# encode the whole body as a hashref -> {"deviceName":"<escaped text>"}.
+	# (encode_json on a bare scalar is rejected by older JSON versions, so the
+	# body is always built from a hashref, same as MAH_sendSetProgramRequest.)
+	my $payload = encode_json({ deviceName => $deviceName });
+	return MAH_sendSetActionRequest($hash, $payload);
+}
+
+#------------------------------------------------------------------------------------------------------
+# MAH_setColors
+# sets the ambient-light color via the "colors" action (PUT /actions, body {"colors":"..."}).
+# accepts either a color name from the "actions_colors" capability list, or an rgb hex value
+# (#RRGGBB). only hoods with ambient light expose this; the washing machine never does.
+#------------------------------------------------------------------------------------------------------
+sub MAH_setColors
+{
+	my ($hash, $color) = @_;
+	my $name = $hash->{NAME};
+
+	my @available = split(/,/, ReadingsVal($name, "actions_colors", ""));
+	my $isHex     = ($color =~ /^#[0-9A-Fa-f]{6}$/);
+
+	# a named color must be in the capability list; an rgb hex value is always allowed
+	if (!$isHex && ! grep {$_ eq $color} @available) {
+		return "'${color}' is currently not available (allowed: " . join(",", @available) . " or an #RRGGBB value)";
+	}
+
+	# encode the whole body as a hashref -> {"colors":"<name or #RRGGBB>"}.
+	# (encode_json on a bare scalar is rejected by older JSON versions, so the
+	# body is always built from a hashref, same as MAH_sendSetProgramRequest.)
+	my $payload = encode_json({ colors => $color });
+	return MAH_sendSetActionRequest($hash, $payload);
 }
 
 #------------------------------------------------------------------------------------------------------
