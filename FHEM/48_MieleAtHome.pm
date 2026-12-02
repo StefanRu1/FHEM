@@ -35,7 +35,7 @@ use Encode qw(encode_utf8);
 use List::Util qw[min max];
 use JSON;
 
-my $version = "2.1.8";
+my $version = "2.1.10";
 
 # Changelog stefanru:
 #  2.1.1  fix: encode_base64($value,'') in MAH_setKeyValue (trailing <0a> broke token storage)
@@ -46,6 +46,8 @@ my $version = "2.1.8";
 #  2.1.6  fix: accept ProgramID (state) and programId (catalog) -> empty program name in lastUsedPrograms
 #  2.1.7  add: set ambientLight enable|disable + extra state readings (core temps, fillingLevels; defined-guarded)
 #  2.1.8  add: set deviceName <text> + set colors <name|#RRGGBB> -> PUT /actions; read actions_colors
+#  2.1.9  fix: MAH_calculateETA "uninitialized value" warnings on empty time arrays (status 3 etc)
+#  2.1.10 rejected 'set' commands now also recorded in reading "lastError" (visible in FTUI, which swallows the set return)
 
 my $MAH_hasMimeBase64 = 1;
 
@@ -1994,6 +1996,14 @@ sub MAH_calculateETA($$$)
 
 	return ("-:-", "-:-") if ($statusRaw == 1 || $statusRaw == 255); # Off
 
+	# the API may send empty time arrays (e.g. status 3 "programmed" without a
+	# chosen delay/duration yet), leaving these undef -> default to 0 so the
+	# arithmetic below does not emit "uninitialized value" warnings.
+	$remainingHour   = 0 if (!defined($remainingHour));
+	$remainingMinute = 0 if (!defined($remainingMinute));
+	$startHour       = 0 if (!defined($startHour));
+	$startMinute     = 0 if (!defined($startMinute));
+
 	my $startOffsetSecs = $startHour     * 3600 + $startMinute     * 60;
 	my $remainingSecs   = $remainingHour * 3600 + $remainingMinute * 60;
 
@@ -2071,6 +2081,18 @@ sub MAH_autocreate($)
 }
 
 #------------------------------------------------------------------------------------------------------
+# MAH_setError
+# records a rejected 'set' in the "lastError" reading AND returns the message, so the reason
+# is visible even when the caller (e.g. FTUI, a devStateIcon click) swallows the set return value.
+#------------------------------------------------------------------------------------------------------
+sub MAH_setError
+{
+	my ($hash, $msg) = @_;
+	readingsSingleUpdate($hash, "lastError", $msg, 1);
+	return $msg;
+}
+
+#------------------------------------------------------------------------------------------------------
 # MAH_setPower
 #------------------------------------------------------------------------------------------------------
 sub MAH_setPower($$)
@@ -2079,10 +2101,10 @@ sub MAH_setPower($$)
 	my $name = $hash->{NAME};
 
 	if ($onOrOff eq "on") {
-		return "power 'on' is currently not available" if (ReadingsNum($name, "actions_powerOn", 0) != 1);
+		return MAH_setError($hash, "power 'on' is currently not available") if (ReadingsNum($name, "actions_powerOn", 0) != 1);
 		return MAH_setAction($hash, "powerOn", "true");
 	} elsif ($onOrOff eq "off") {
-		return "power 'off' is currently not available" if (ReadingsNum($name, "actions_powerOff", 0) != 1);
+		return MAH_setError($hash, "power 'off' is currently not available") if (ReadingsNum($name, "actions_powerOff", 0) != 1);
 		return MAH_setAction($hash, "powerOff", "true");
 	} else {
 		return "use either 'on' or 'off'";
@@ -2099,12 +2121,12 @@ sub MAH_setProcessAction($$)
 
 	my ($processActionId) = grep{ PROCESS_ACTIONS->{$_} eq $processActionName } keys %{PROCESS_ACTIONS()};
 	if (!defined $processActionId) {
-		return "invalid processAction: '${processActionName}'";
+		return MAH_setError($hash, "invalid processAction: '${processActionName}'");
 	}
 
 	my @availableProcessActions = split(/,/, ReadingsVal($name, "actions_processAction", ""));
 	if (! grep {$_ eq $processActionId} @availableProcessActions) {
-		return "'${processActionName}' is currently not available";
+		return MAH_setError($hash, "'${processActionName}' is currently not available");
 	}
 
 	return MAH_setAction($hash, "processAction", "${processActionId}");
@@ -2120,12 +2142,12 @@ sub MAH_setLight($$)
 
 	my ($lightActionId) = grep{ LIGHT_ACTIONS->{$_} eq $lightActionName } keys %{LIGHT_ACTIONS()};
 	if (!defined $lightActionId) {
-		return "invalid light action: '${lightActionName}'";
+		return MAH_setError($hash, "invalid light action: '${lightActionName}'");
 	}
 
 	my @availableLightActions = split(/,/, ReadingsVal($name, "actions_light", ""));
 	if (! grep {$_ eq $lightActionId} @availableLightActions) {
-		return "'${lightActionName}' is currently not available";
+		return MAH_setError($hash, "'${lightActionName}' is currently not available");
 	}
 
 	return MAH_setAction($hash, "light", "${lightActionId}");
@@ -2141,12 +2163,12 @@ sub MAH_setAmbientLight($$)
 
 	my ($actionId) = grep{ LIGHT_ACTIONS->{$_} eq $actionName } keys %{LIGHT_ACTIONS()};
 	if (!defined $actionId) {
-		return "invalid ambientLight action: '${actionName}'";
+		return MAH_setError($hash, "invalid ambientLight action: '${actionName}'");
 	}
 
 	my @available = split(/,/, ReadingsVal($name, "actions_ambientLight", ""));
 	if (! grep {$_ eq $actionId} @available) {
-		return "'${actionName}' is currently not available";
+		return MAH_setError($hash, "'${actionName}' is currently not available");
 	}
 
 	return MAH_setAction($hash, "ambientLight", "${actionId}");
@@ -2162,12 +2184,12 @@ sub MAH_setMode($$)
 
 	my ($modeActionId) = grep{ MODE_ACTIONS->{$_} eq $modeActionName } keys %{MODE_ACTIONS()};
 	if (!defined $modeActionId) {
-		return "invalid mode action: '${modeActionName}'";
+		return MAH_setError($hash, "invalid mode action: '${modeActionName}'");
 	}
 
 	my @availableModeActions = split(/,/, ReadingsVal($name, "actions_modes", ""));
 	if (! grep {$_ eq $modeActionId} @availableModeActions) {
-		return "'${modeActionName}' is currently not available";
+		return MAH_setError($hash, "'${modeActionName}' is currently not available");
 	}
 
 	return MAH_setAction($hash, "modes", "${modeActionId}");
@@ -2185,7 +2207,7 @@ sub MAH_setDeviceName
 	my $name = $hash->{NAME};
 
 	if (ReadingsNum($name, "actions_deviceName", 0) != 1) {
-		return "'deviceName' is currently not available";
+		return MAH_setError($hash, "'deviceName' is currently not available");
 	}
 
 	# encode the whole body as a hashref -> {"deviceName":"<escaped text>"}.
@@ -2211,7 +2233,7 @@ sub MAH_setColors
 
 	# a named color must be in the capability list; an rgb hex value is always allowed
 	if (!$isHex && ! grep {$_ eq $color} @available) {
-		return "'${color}' is currently not available (allowed: " . join(",", @available) . " or an #RRGGBB value)";
+		return MAH_setError($hash, "'${color}' is currently not available (allowed: " . join(",", @available) . " or an #RRGGBB value)");
 	}
 
 	# encode the whole body as a hashref -> {"colors":"<name or #RRGGBB>"}.
@@ -2271,7 +2293,7 @@ sub MAH_setProgram
 
 		$programId = MAH_resolveProgramId($hash, $arg);
 		if (!defined($programId)) {
-			return "unknown program '${arg}'. run 'get $name programs' first (appliance must be on), then pick a listed name or use the numeric programId";
+			return MAH_setError($hash, "unknown program '${arg}'. run 'get $name programs' first (appliance must be on), then pick a listed name or use the numeric programId");
 		}
 	}
 
@@ -2401,12 +2423,12 @@ sub MAH_setVentilationStep($$)
 
 	my ($ventilationStepId) = grep{ VENTILATION_STEPS->{$_} eq $ventilationStepName } keys %{VENTILATION_STEPS()};
 	if (!defined $ventilationStepId) {
-		return "invalid ventilation step: '${ventilationStepName}'";
+		return MAH_setError($hash, "invalid ventilation step: '${ventilationStepName}'");
 	}
 
 	my @availableVentilationStepIds = split(/,/, ReadingsVal($name, "actions_ventilationStep", ""));
 	if (! grep {$_ eq $ventilationStepId} @availableVentilationStepIds) {
-		return "'${ventilationStepName}' is currently not available";
+		return MAH_setError($hash, "'${ventilationStepName}' is currently not available");
 	}
 
 	return MAH_setAction($hash, "ventilationStep", "${ventilationStepId}");
