@@ -35,7 +35,7 @@ use Encode qw(encode_utf8);
 use List::Util qw[min max];
 use JSON;
 
-my $version = "2.1.10";
+my $version = "2.1.12";
 
 # Changelog stefanru:
 #  2.1.1  fix: encode_base64($value,'') in MAH_setKeyValue (trailing <0a> broke token storage)
@@ -48,6 +48,8 @@ my $version = "2.1.10";
 #  2.1.8  add: set deviceName <text> + set colors <name|#RRGGBB> -> PUT /actions; read actions_colors
 #  2.1.9  fix: MAH_calculateETA "uninitialized value" warnings on empty time arrays (status 3 etc)
 #  2.1.10 rejected 'set' commands now also recorded in reading "lastError" (visible in FTUI, which swallows the set return)
+#  2.1.11 add: get fillingLevels (GET /fillingLevels - separate endpoint; TwinDos cartridge levels for washers not in /state)
+#  2.1.12 doc: clarify 'set program' usage - temperature/duration only apply to ovens (washing machine takes only programId, per swagger spec)
 
 my $MAH_hasMimeBase64 = 1;
 
@@ -467,7 +469,7 @@ sub MAH_SetFn($$@)
 		return MAH_setMode($hash, $args[0]);
 	}
 	elsif( $cmd eq 'program') {
-		return "usage: program <programId|name> [temperature <celsius>] [duration <[h]h:mm>]" if(@args < 1);
+		return "usage: program <programId|name> [temperature <celsius>] [duration <[h]h:mm>] (temperature/duration only apply to ovens; a washing machine takes only the programId)" if(@args < 1);
 		return MAH_setProgram($hash, @args);
 	}
 	elsif( $cmd eq 'deviceName') {
@@ -604,6 +606,11 @@ sub MAH_GetFn($$@)
 		return "lastUsedPrograms needs a valid ACCESS_TOKEN, please try again" if (MAH_getAccessToken($hash) eq "");
 		return MAH_blockingGetLastUsedProgramsRequest($hash);
 	}
+	elsif( $opt eq 'fillingLevels' ) {
+		return "fillingLevels is only available on a device instance (not the gateway)" if (!defined($hash->{DEVICE_ID}));
+		return "fillingLevels needs a valid ACCESS_TOKEN, please try again" if (MAH_getAccessToken($hash) eq "");
+		return MAH_blockingGetFillingLevelsRequest($hash);
+	}
 	else
 	{
 		# these are only allowed when MAH is not 'disabled'
@@ -611,6 +618,7 @@ sub MAH_GetFn($$@)
 		$list   .= "programs:noArg "       if (defined($hash->{DEVICE_ID}) && !MAH_isDisabled($hash));
 		$list   .= "failureDetails:noArg " if (defined($hash->{DEVICE_ID}) && !MAH_isDisabled($hash));
 		$list   .= "lastUsedPrograms:noArg " if (defined($hash->{DEVICE_ID}) && !MAH_isDisabled($hash));
+		$list   .= "fillingLevels:noArg " if (defined($hash->{DEVICE_ID}) && !MAH_isDisabled($hash));
 		return "Unknown argument $opt, choose one of $list";
 	}
 }
@@ -1468,6 +1476,88 @@ sub MAH_blockingGetFailureDetailsRequest($)
 	                     (scalar(@readable) ? join("; ", @readable) : "none"), 1);
 
 	return (scalar(@readable) ? join("\n", @readable) : "no failures reported");
+}
+
+#------------------------------------------------------------------------------------------------------
+# MAH_blockingGetFillingLevelsRequest
+# GET /v1/devices/{id}/fillingLevels -> a flat object of plain percentages, e.g.
+#   { "twinDosContainer1FillingLevel":47, "twinDosContainer2FillingLevel":53,
+#     "powerDiscFillingLevel":null, "saltFillingLevel":null, "rinseAidFillingLevel":null,
+#     "coalFilterSaturation":null, "fatFilterSaturation":null,
+#     "descalingCounter":null, "degreasingCounter":null, "milkCleaningCounter":null }
+# This is a SEPARATE endpoint from GET /state (which does not carry these for all devices),
+# so for washing machines the TwinDos cartridge levels are only available here.
+# Only non-null fields are written as readings.
+#------------------------------------------------------------------------------------------------------
+sub MAH_blockingGetFillingLevelsRequest($)
+{
+	my ($hash) = @_;
+	my $name = $hash->{NAME};
+
+	my $deviceId = $hash->{DEVICE_ID};
+	if (!defined($deviceId) || $deviceId eq "") {
+		return "Please set deviceId first";
+	}
+
+	my $token = MAH_getAccessToken($hash);
+	if ($token eq "") {
+		return "Please authenticate first";
+	}
+
+	my $url = "https://api.mcs3.miele.com/v1/devices/${deviceId}/fillingLevels";
+	my $header = { "accept"        => "application/json; charset=utf-8",
+	               "Authorization" => "Bearer " . $token };
+	my ($err, $data) = HttpUtils_BlockingGet({
+		url         => $url,
+		header      => $header,
+		timeout     => 10,
+		hash        => $hash,
+		method      => "GET",
+	});
+
+	MAH_LogReply($hash, undef, $err, $data);
+
+	if ($err) {
+		MAH_Log($hash, 3, "Error: $err");
+		readingsSingleUpdate($hash, "lastError", "fillingLevels failed: $err", 1);
+		return $err;
+	}
+
+	my $decoded = eval{decode_json($data)};
+	if ($@) {
+		MAH_Log($hash, 3, "JSON error while request: $@");
+		return "JSON error: $@";
+	}
+
+	if (ref($decoded) eq "HASH" && exists($decoded->{message})) {
+		my $m = MAH_hintForApiError($decoded->{message});
+		readingsSingleUpdate($hash, "lastError", "fillingLevels failed: " . $m, 1);
+		return $m;
+	}
+
+	if (ref($decoded) ne "HASH") {
+		MAH_Log($hash, 3, "got wrong message for $name");
+		return "unexpected reply";
+	}
+
+	no strict "refs";
+
+	readingsBeginUpdate($hash);
+	my @readable;
+	foreach my $k (qw(twinDosContainer1FillingLevel twinDosContainer2FillingLevel
+	                  powerDiscFillingLevel saltFillingLevel rinseAidFillingLevel
+	                  coalFilterSaturation fatFilterSaturation
+	                  descalingCounter degreasingCounter milkCleaningCounter)) {
+		if (defined($decoded->{$k})) {
+			readingsBulkUpdate($hash, $k, $decoded->{$k});
+			push(@readable, "${k}: " . $decoded->{$k});
+		}
+	}
+	readingsEndUpdate($hash, 1);
+
+	use strict "refs";
+
+	return (scalar(@readable) ? join("\n", @readable) : "no filling levels reported for this device");
 }
 
 #------------------------------------------------------------------------------------------------------
