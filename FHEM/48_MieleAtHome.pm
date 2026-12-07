@@ -35,7 +35,7 @@ use Encode qw(encode_utf8);
 use List::Util qw[min max];
 use JSON;
 
-my $version = "2.1.12";
+my $version = "2.1.13";
 
 # Changelog stefanru:
 #  2.1.1  fix: encode_base64($value,'') in MAH_setKeyValue (trailing <0a> broke token storage)
@@ -50,6 +50,7 @@ my $version = "2.1.12";
 #  2.1.10 rejected 'set' commands now also recorded in reading "lastError" (visible in FTUI, which swallows the set return)
 #  2.1.11 add: get fillingLevels (GET /fillingLevels - separate endpoint; TwinDos cartridge levels for washers not in /state)
 #  2.1.12 doc: clarify 'set program' usage - temperature/duration only apply to ovens (washing machine takes only programId, per swagger spec)
+#  2.1.13 fix: encode_utf8 on program catalog entry + failureDetails reading (umlauts in API text, e.g. Feinwaesche, with attr lang); use CommandXY instead of fhem("..") inside module (forum feedback)
 
 my $MAH_hasMimeBase64 = 1;
 
@@ -253,7 +254,7 @@ sub MAH_DefFn($$)
 		MAH_Log($hash, 4, "finished define with deviceId: $deviceId");
 	}
 
-	fhem("deletereading $name lastError");
+	CommandDeleteReading(undef, "$name lastError");
 
 	if (MAH_isDisabled($hash)) {
 		readingsSingleUpdate( $hash, "state", "disabled", 1 );
@@ -907,7 +908,7 @@ sub MAH_updateEventSourceReadings($$$$)
 		delete($hash->{EventSource});
 		delete($hash->{EventSourceLastUpdate});
 		delete($hash->{EventSourceLastConnect});
-		fhem("deletereading $name _EventSource.*");
+		CommandDeleteReading(undef, "$name _EventSource.*");
 		return;
 	}
 
@@ -961,7 +962,7 @@ sub MAH_refreshAccessToken($)
 		$hash->{TOKEN_REFRESH_IN_PROGRESS} = 0;
 		return;
 	} else {
-		fhem("deletereading $name lastError");
+		CommandDeleteReading(undef, "$name lastError");
 	}
 
 	my $refreshToken = MAH_getRefreshTokenPrivate($hash);
@@ -1394,7 +1395,7 @@ sub MAH_blockingGetProgramsRequest($)
 		next unless (defined($id));
 		my $safe = $pname;
 		$safe =~ s/\s+/_/g;
-		push(@catalog,  "${id}:${safe}");
+		push(@catalog,  encode_utf8("${id}:${safe}"));
 		push(@readable, "${id} = ${pname}");
 	}
 
@@ -1473,7 +1474,7 @@ sub MAH_blockingGetFailureDetailsRequest($)
 	use strict "refs";
 
 	readingsSingleUpdate($hash, "failureDetails",
-	                     (scalar(@readable) ? join("; ", @readable) : "none"), 1);
+	                     encode_utf8(scalar(@readable) ? join("; ", @readable) : "none"), 1);
 
 	return (scalar(@readable) ? join("\n", @readable) : "no failures reported");
 }
@@ -1626,7 +1627,7 @@ sub MAH_blockingGetLastUsedProgramsRequest($)
 	no strict "refs";
 
 	# clear previous lastProgram_* readings so stale entries don't linger
-	fhem("deletereading $name lastProgram_.*");
+	CommandDeleteReading(undef, "$name lastProgram_.*");
 
 	my @readable;
 	my $idx = 0;
@@ -2155,12 +2156,12 @@ sub MAH_autocreate($)
 			if (IsDevice($nameOfDevice)) {
 				MAH_Log($hash, 3, "not autocreating device, as device with proposed name already exists (${nameOfDevice})");
 			} else {
-				fhem("define $nameOfDevice MieleAtHome ${deviceId}\@${name}");
+				CommandDefine(undef, "$nameOfDevice MieleAtHome ${deviceId}\@${name}");
 				if (IsDevice($nameOfDevice)) {
 					# return "Can't create, device $nameOfDevice already existing."
 					# 	unless (IsDevice($nameOfDevice, "IPCAM"));
 
-					fhem("attr ".$nameOfDevice." comment Auto-created by $name")
+					CommandAttr(undef, $nameOfDevice." comment Auto-created by $name")
 						unless (defined($attr{$nameOfDevice}{comment}));
 
 					MAH_Log($hash, 3, "created device ${nameOfDevice}, with deviceId ${deviceId}");
