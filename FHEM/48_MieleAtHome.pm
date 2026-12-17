@@ -35,7 +35,7 @@ use Encode qw(encode_utf8);
 use List::Util qw[min max];
 use JSON;
 
-my $version = "2.1.13";
+my $version = "2.1.14";
 
 # Changelog stefanru:
 #  2.1.1  fix: encode_base64($value,'') in MAH_setKeyValue (trailing <0a> broke token storage)
@@ -51,6 +51,8 @@ my $version = "2.1.13";
 #  2.1.11 add: get fillingLevels (GET /fillingLevels - separate endpoint; TwinDos cartridge levels for washers not in /state)
 #  2.1.12 doc: clarify 'set program' usage - temperature/duration only apply to ovens (washing machine takes only programId, per swagger spec)
 #  2.1.13 fix: encode_utf8 on program catalog entry + failureDetails reading (umlauts in API text, e.g. Feinwaesche, with attr lang); use CommandXY instead of fhem("..") inside module (forum feedback)
+#  2.1.14 fix: undef-safe MAH_encUtf8 wrapper (older Encode.pm warns on encode_utf8(undef) for fields a device does not report, e.g. light/batteryLevel on washers)
+#         fix: API error reply on GET /devices (e.g. {"code":500,"message":"GENERIC_TECHNICAL_ERROR"}) was taken as device list -> autocreate made Miele_code/Miele_message; now reported in lastError
 
 my $MAH_hasMimeBase64 = 1;
 
@@ -583,7 +585,7 @@ sub MAH_GetFn($$@)
 		my $devices = MAH_blockingGetAllDevicesRequest($hash);
 		if(ref($devices) ne 'ARRAY') {
 			readingsSingleUpdate($hash, "lastError", "listDevices failed: $devices", 1);
-			return;
+			return "listDevices failed: $devices";
 		}
 
 		my $retval;
@@ -1283,18 +1285,30 @@ sub MAH_blockingGetAllDevicesRequest($)
 	my $decoded = eval{decode_json($data)};
 	if ($@) {
 		MAH_Log($hash, 3, "JSON error while request: $@");
-		return;
+		return "invalid JSON reply from Miele API";
 	}
 
 	if (ref($decoded) ne "HASH") {
 		MAH_Log($hash, 3, "got wrong message for $name: $decoded");
-		return;
+		return "unexpected reply from Miele API";
+	}
+
+	# an API error is a hash too, e.g. {"code":500,"message":"GENERIC_TECHNICAL_ERROR ..."}.
+	# Without this check its keys "code"/"message" were taken as device ids and
+	# autocreate defined bogus devices Miele_code / Miele_message.
+	if (exists($decoded->{code}) || exists($decoded->{message})) {
+		my $code = defined($decoded->{code})    ? $decoded->{code}    : "?";
+		my $msg  = defined($decoded->{message}) ? $decoded->{message} : "";
+		MAH_Log($hash, 2, "Miele API returned an error for the device list: code ${code} ${msg}");
+		return "Miele API error ${code}: ${msg}";
 	}
 
 	no strict "refs";
 
 	my @retval;
 	foreach my $id (keys %{$decoded}) {
+		# every entry of a real device list is an object with an ident block
+		next if (ref($decoded->{$id}) ne "HASH" || ref($decoded->{$id}->{ident}) ne "HASH");
 		push(@retval, [$id, $decoded->{$id}->{ident}->{type}->{value_localized}]);
 	}
 
@@ -1395,7 +1409,7 @@ sub MAH_blockingGetProgramsRequest($)
 		next unless (defined($id));
 		my $safe = $pname;
 		$safe =~ s/\s+/_/g;
-		push(@catalog,  encode_utf8("${id}:${safe}"));
+		push(@catalog,  MAH_encUtf8("${id}:${safe}"));
 		push(@readable, "${id} = ${pname}");
 	}
 
@@ -1474,7 +1488,7 @@ sub MAH_blockingGetFailureDetailsRequest($)
 	use strict "refs";
 
 	readingsSingleUpdate($hash, "failureDetails",
-	                     encode_utf8(scalar(@readable) ? join("; ", @readable) : "none"), 1);
+	                     MAH_encUtf8(scalar(@readable) ? join("; ", @readable) : "none"), 1);
 
 	return (scalar(@readable) ? join("\n", @readable) : "no failures reported");
 }
@@ -1657,7 +1671,7 @@ sub MAH_blockingGetLastUsedProgramsRequest($)
 		# one compact summary line per past program
 		my $line = sprintf("%s | %s - %s | %s | %s",
 		                   $pname, $startAt, $endAt, $energy, $water);
-		readingsSingleUpdate($hash, "lastProgram_${idx}", encode_utf8($line), 1);
+		readingsSingleUpdate($hash, "lastProgram_${idx}", MAH_encUtf8($line), 1);
 		push(@readable, "${idx}: ${line}");
 	}
 	readingsSingleUpdate($hash, "lastProgram_count", $idx, 1);
@@ -1760,38 +1774,38 @@ sub MAH_updateDeviceReadings($$)
 	no strict "refs";
 
 	readingsBeginUpdate($hash);
-	readingsBulkUpdate($hash, "communicationModuleReleaseVersion", encode_utf8($json->{ident}->{xkmIdentLabel}->{releaseVersion}));
-	readingsBulkUpdate($hash, "communicationModuleTechType",       encode_utf8($json->{ident}->{xkmIdentLabel}->{techType}));
-	readingsBulkUpdate($hash, "deviceHardwareFabIndex",            encode_utf8($json->{ident}->{deviceIdentLabel}->{fabIndex}));
-	readingsBulkUpdate($hash, "deviceHardwareFabNumber",           encode_utf8($json->{ident}->{deviceIdentLabel}->{fabNumber}));
-	readingsBulkUpdate($hash, "deviceHardwareMatNumber",           encode_utf8($json->{ident}->{deviceIdentLabel}->{matNumber}));
-	readingsBulkUpdate($hash, "deviceHardwareTechType",            encode_utf8($json->{ident}->{deviceIdentLabel}->{techType}));
-	readingsBulkUpdate($hash, "deviceName",                        encode_utf8($json->{ident}->{deviceName}));
-	readingsBulkUpdate($hash, "deviceType",                        encode_utf8($json->{ident}->{type}->{value_localized}));
+	readingsBulkUpdate($hash, "communicationModuleReleaseVersion", MAH_encUtf8($json->{ident}->{xkmIdentLabel}->{releaseVersion}));
+	readingsBulkUpdate($hash, "communicationModuleTechType",       MAH_encUtf8($json->{ident}->{xkmIdentLabel}->{techType}));
+	readingsBulkUpdate($hash, "deviceHardwareFabIndex",            MAH_encUtf8($json->{ident}->{deviceIdentLabel}->{fabIndex}));
+	readingsBulkUpdate($hash, "deviceHardwareFabNumber",           MAH_encUtf8($json->{ident}->{deviceIdentLabel}->{fabNumber}));
+	readingsBulkUpdate($hash, "deviceHardwareMatNumber",           MAH_encUtf8($json->{ident}->{deviceIdentLabel}->{matNumber}));
+	readingsBulkUpdate($hash, "deviceHardwareTechType",            MAH_encUtf8($json->{ident}->{deviceIdentLabel}->{techType}));
+	readingsBulkUpdate($hash, "deviceName",                        MAH_encUtf8($json->{ident}->{deviceName}));
+	readingsBulkUpdate($hash, "deviceType",                        MAH_encUtf8($json->{ident}->{type}->{value_localized}));
 
 	readingsBulkUpdate($hash, "elapsedTime",           MAH_formatTime(@{$json->{state}->{elapsedTime}}));
 	readingsBulkUpdate($hash, "remainingTime",         MAH_formatTime(@{$json->{state}->{remainingTime}}));
 	readingsBulkUpdate($hash, "startTime",             MAH_formatTime(@{$json->{state}->{startTime}}));
 
-	readingsBulkUpdate($hash, "dryingStep",            encode_utf8($json->{state}->{dryingStep}->{value_localized}));
-	readingsBulkUpdate($hash, "light",                 encode_utf8($json->{state}->{light}));
-	readingsBulkUpdate($hash, "batteryLevel",          encode_utf8($json->{state}->{batteryLevel}));
-	readingsBulkUpdate($hash, "programID",             encode_utf8($json->{state}->{ProgramID}->{value_localized}));
-	readingsBulkUpdate($hash, "programPhase",          encode_utf8($json->{state}->{programPhase}->{value_localized}));
-	readingsBulkUpdate($hash, "programType",           encode_utf8($json->{state}->{programType}->{value_localized}));
-	readingsBulkUpdate($hash, "spinningSpeed",         encode_utf8($json->{state}->{spinningSpeed}->{value_localized}));
-	readingsBulkUpdate($hash, "status",                encode_utf8($json->{state}->{status}->{value_localized}));
+	readingsBulkUpdate($hash, "dryingStep",            MAH_encUtf8($json->{state}->{dryingStep}->{value_localized}));
+	readingsBulkUpdate($hash, "light",                 MAH_encUtf8($json->{state}->{light}));
+	readingsBulkUpdate($hash, "batteryLevel",          MAH_encUtf8($json->{state}->{batteryLevel}));
+	readingsBulkUpdate($hash, "programID",             MAH_encUtf8($json->{state}->{ProgramID}->{value_localized}));
+	readingsBulkUpdate($hash, "programPhase",          MAH_encUtf8($json->{state}->{programPhase}->{value_localized}));
+	readingsBulkUpdate($hash, "programType",           MAH_encUtf8($json->{state}->{programType}->{value_localized}));
+	readingsBulkUpdate($hash, "spinningSpeed",         MAH_encUtf8($json->{state}->{spinningSpeed}->{value_localized}));
+	readingsBulkUpdate($hash, "status",                MAH_encUtf8($json->{state}->{status}->{value_localized}));
 	readingsBulkUpdate($hash, "statusRaw",             $json->{state}->{status}->{value_raw});
-	readingsBulkUpdate($hash, "ventilationStep",       encode_utf8($json->{state}->{ventilationStep}->{value_localized}));
+	readingsBulkUpdate($hash, "ventilationStep",       MAH_encUtf8($json->{state}->{ventilationStep}->{value_localized}));
 
 	# not documented yet
 	#readingsBulkUpdate($hash, "plateStep",             @{$json->{state}->{plateStep}});
 
 	# not documented yet
-	readingsBulkUpdate($hash, "ecoFeedbackCurrentWaterConsumption",   encode_utf8($json->{state}->{ecoFeedback}->{currentWaterConsumption}->{value}));
-	readingsBulkUpdate($hash, "ecoFeedbackCurrentEnergyConsumption",  encode_utf8($json->{state}->{ecoFeedback}->{currentEnergyConsumption}->{value}));
-	readingsBulkUpdate($hash, "ecoFeedbackWaterForecast",             encode_utf8($json->{state}->{ecoFeedback}->{waterForecast}));
-	readingsBulkUpdate($hash, "ecoFeedbackEnergyForecast",            encode_utf8($json->{state}->{ecoFeedback}->{energyForecast}));
+	readingsBulkUpdate($hash, "ecoFeedbackCurrentWaterConsumption",   MAH_encUtf8($json->{state}->{ecoFeedback}->{currentWaterConsumption}->{value}));
+	readingsBulkUpdate($hash, "ecoFeedbackCurrentEnergyConsumption",  MAH_encUtf8($json->{state}->{ecoFeedback}->{currentEnergyConsumption}->{value}));
+	readingsBulkUpdate($hash, "ecoFeedbackWaterForecast",             MAH_encUtf8($json->{state}->{ecoFeedback}->{waterForecast}));
+	readingsBulkUpdate($hash, "ecoFeedbackEnergyForecast",            MAH_encUtf8($json->{state}->{ecoFeedback}->{energyForecast}));
 
 	readingsBulkUpdate($hash, "remoteEnableFullRC",      $json->{state}->{remoteEnable}->{fullRemoteControl});
 	readingsBulkUpdate($hash, "remoteEnableSmartGrid",   $json->{state}->{remoteEnable}->{smartGrid});
@@ -1861,7 +1875,7 @@ sub MAH_updateDeviceReadings($$)
 	readingsBulkUpdate($hash, "eta",   $eta);
 	readingsBulkUpdate($hash, "etaHR", $etaHR);
 	readingsBulkUpdate($hash, "state", sprintf("%s (%s)",
-	                   encode_utf8($json->{state}->{status}->{value_localized}), $eta));
+	                   MAH_encUtf8($json->{state}->{status}->{value_localized}), $eta));
 
 	readingsEndUpdate($hash, 1 );
 
@@ -2064,6 +2078,14 @@ sub MAH_calculateETA($$$)
 {
 	my ($remaining, $start, $statusRaw) = @_;
 
+	# eta   = absolute end time of the program as HH:MM (always a point in time)
+	# etaHR = "human readable" variant for displays:
+	#         - running (5):  same as eta, but in the last 15 minutes the remaining
+	#                         time "+H:MM" instead of the end time
+	#         - delay (4):    same as eta (end time incl. start delay)
+	#         - on/end (2/7): remaining time "+H:MM", or "Ende" if nothing remains
+	#         - off/n.c.:     "-:-" for both
+
 	# 1 = OFF
 	# 2 = ON
 	# 3 = PROGRAMMED
@@ -2169,6 +2191,20 @@ sub MAH_autocreate($)
 			}
 		}
 	}
+}
+
+#------------------------------------------------------------------------------------------------------
+# MAH_encUtf8
+#   undef-safe encode_utf8: older Encode.pm versions (e.g. perl 5.24) warn on
+#   encode_utf8(undef), which happens for every field a device does not report
+#   (light/batteryLevel on a washer). undef stays undef, like before.
+#   No prototype on purpose (reload-safe).
+#------------------------------------------------------------------------------------------------------
+sub MAH_encUtf8
+{
+	my ($str) = @_;
+	return undef if (!defined($str));
+	return encode_utf8($str);
 }
 
 #------------------------------------------------------------------------------------------------------
